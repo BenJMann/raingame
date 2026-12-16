@@ -1,0 +1,1006 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Little Raincloud</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #5b6170; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; touch-action: none; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+"use strict";
+
+// ---------- setup ----------
+const cv = document.getElementById('c');
+const ctx = cv.getContext('2d');
+let W = 0, H = 0, DPR = 1, SCALE = 1; // SCALE = css px per world unit
+
+function resize() {
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  W = innerWidth; H = innerHeight;
+  cv.width = Math.round(W * DPR); cv.height = Math.round(H * DPR);
+  // the page can briefly report a zero-size window; never let the scale hit 0
+  SCALE = Math.max(0.05, Math.min(H / 720, W / 900));
+}
+addEventListener('resize', resize);
+resize();
+
+const viewW = () => W / SCALE;
+const viewH = () => H / SCALE;
+
+// ---------- utils ----------
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const lerp = (a, b, t) => a + (b - a) * t;
+const smooth = t => t * t * (3 - 2 * t);
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = a + 0x6D2B79F5 | 0;
+    let t = Math.imul(a ^ a >>> 15, 1 | a);
+    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  };
+}
+function hex(h) { const n = parseInt(h.slice(1), 16); return [n >> 16 & 255, n >> 8 & 255, n & 255]; }
+function mix(c1, c2, t) { return c1.map((v, i) => Math.round(lerp(v, c2[i], t))); }
+function rgb(c, a = 1) { return `rgba(${c[0]},${c[1]},${c[2]},${a})`; }
+const WET = [55, 60, 72];
+
+// ---------- world shape ----------
+const ZONE_W = 1800, PEAK_X = 8400, WORLD_END = 8900, MOUNTAIN_H = 3200;
+
+function groundY(x) {
+  const t = clamp(x / PEAK_X, 0, 1);
+  let h = MOUNTAIN_H * 0.92 * smooth(t);
+  h += 260 * Math.exp(-Math.pow((x - PEAK_X) / 320, 2));
+  h += (Math.sin(x * 0.0041) * 28 + Math.sin(x * 0.0113 + 1.3) * 11) * (0.25 + t);
+  if (x > PEAK_X) h -= (x - PEAK_X) * 0.9;
+  return -h;
+}
+
+// sky palettes per zone: valley, farm, forest, alpine, summit
+const PAL = [
+  { top: '#8e99a8', bot: '#cfd1cc', far: '#a3aab1', near: '#8f9894' },
+  { top: '#86909f', bot: '#c4c6c1', far: '#9ba2aa', near: '#878f8a' },
+  { top: '#747e8e', bot: '#aeb2b3', far: '#8d949d', near: '#737c7c' },
+  { top: '#68717f', bot: '#a2a7ad', far: '#878e98', near: '#6e7680' },
+  { top: '#5a606e', bot: '#babec4', far: '#9298a2', near: '#80868f' },
+];
+
+// ---------- people & props ----------
+function P(x, o) {
+  const p = Object.assign({
+    x, dir: 1, speed: 14, pose: 'stand', seat: 0, reaction: 'leave', leaveDir: 1,
+    state: 'idle', t: 0, hit: false, alpha: 1, wet: 0, bubble: 0, walk: Math.random() * 5,
+    shirt: '#7d8aa0', pants: '#4a4e5a', skin: '#d8bfa4', hair: '#3a2f2a',
+  }, o);
+  p.shirtC = hex(p.shirt); p.pantsC = hex(p.pants); p.skinC = hex(p.skin); p.hairC = hex(p.hair);
+  if (p.pack) p.packC = hex(p.pack);
+  if (p.umbrellaColor) p.umbC = hex(p.umbrellaColor); else p.umbC = hex('#5d6a80');
+  return p;
+}
+
+function buildWorld() {
+  const rnd = mulberry32(11);
+  const props = [], people = [], trees = [], groundProps = [], boxProps = [], kites = [];
+
+  // --- valley town ---
+  for (const hx of [150, 420, 700, 1260]) props.push({ type: 'house', x: hx, walls: rnd() < 0.5 ? '#a8998a' : '#9d9a92' });
+  props.push({ type: 'busstop', x: 668 });
+  const blanket = { type: 'blanket', x: 903, gone: false, a: 1 };
+  props.push(blanket);
+  props.push({ type: 'arch', x: 1520 });
+
+  people.push(P(300, { stroll: [250, 580], reaction: 'walkHome', home: 434, shirt: '#6f7f99' }));
+  people.push(P(650, { reaction: 'umbrella', shirt: '#8c7a6b', umbrellaColor: '#4f5b6e', dir: -1 }));
+  people.push(P(888, { pose: 'sit', reaction: 'leave', leaveDir: -1, group: 'picnic', blanket, shirt: '#b38f7a' }));
+  people.push(P(918, { pose: 'sit', dir: -1, reaction: 'leave', leaveDir: -1, group: 'picnic', blanket, shirt: '#7f9488', hair: '#7a5a3a' }));
+  const kite = { x: 1160, y: 0, vy: 0, rot: 0, falling: false, landed: false };
+  const kid = P(1100, { kid: true, kite, reaction: 'slump', thought: 'the kite came down.', shirt: '#b39a5e', hair: '#5a3d2a' });
+  kite.kid = kid; kites.push(kite); people.push(kid);
+  people.push(P(1508, { dress: true, shirt: '#f2f0ec', hair: '#6b4a32', group: 'couple', reaction: 'together', meet: 1515, thought: 'it was their wedding.' }));
+  people.push(P(1532, { dir: -1, shirt: '#33363d', pants: '#2a2c31', group: 'couple', reaction: 'together', meet: 1525 }));
+  people.push(P(1462, { reaction: 'umbrella', shirt: '#7a8d9e', umbrellaColor: '#6a5d6e' }));
+  people.push(P(1480, { reaction: 'leave', leaveDir: -1, shirt: '#a07f86', dress: true, hair: '#2e2622' }));
+  people.push(P(1566, { dir: -1, reaction: 'umbrella', shirt: '#6e7a6a', umbrellaColor: '#5e6a5a' }));
+  people.push(P(1588, { dir: -1, reaction: 'leave', leaveDir: 1, shirt: '#8f8471', hair: '#888078' }));
+
+  // --- farmland ---
+  props.push({ type: 'fence', x0: 1950, x1: 2180, x: 2065 });
+  props.push({ type: 'barn', x: 2250 });
+  props.push({ type: 'house', x: 3040, walls: '#b0a594' });
+  people.push(P(2330, { stroll: [2300, 2430], speed: 10, reaction: 'walkHome', home: 2250, hat: true, shirt: '#7c6b55', pants: '#46505f', thought: 'not today, apparently.' }));
+  people.push(P(2380, { dog: true, stroll: [2340, 2470], speed: 18, reaction: 'shake', home: 2250, shirt: '#8a6a4a' }));
+  const washing = { type: 'washing', x0: 2770, x1: 2860, x: 2815, wet: 0, said: false };
+  washing.y0 = Math.min(groundY(2770), groundY(2860)) - 34;
+  washing.y1 = Math.max(groundY(2770), groundY(2860)) - 12;
+  washing.onRain = () => {
+    washing.wet = Math.min(1, washing.wet + 0.0015);
+    if (washing.wet > 0.4) say('the washing was nearly dry.');
+  };
+  props.push(washing); boxProps.push(washing);
+  people.push(P(2885, { dir: -1, reaction: 'walkHome', home: 3054, shirt: '#9a8aa0' }));
+  const wheat = { type: 'wheat', x0: 3150, x1: 3500, x: 3325, water: 0 };
+  wheat.onRain = () => {
+    wheat.water = Math.min(1, wheat.water + 0.0012);
+    if (wheat.water >= 1) say('the field drank it all up. that\'s something.');
+  };
+  props.push(wheat); groundProps.push(wheat);
+
+  // --- forest trail ---
+  people.push(P(3950, { stroll: [3900, 4250], speed: 9, pack: '#6a5a48', group: 'hikers', reaction: 'hood', leaveDir: 1, shirt: '#8a5a50' }));
+  people.push(P(3972, { stroll: [3922, 4272], speed: 9, pack: '#4f5a4a', group: 'hikers', reaction: 'hood', leaveDir: 1, shirt: '#5a6e7f' }));
+  props.push({ type: 'rock', x: 4600 });
+  people.push(P(4600, { pose: 'sit', seat: 7, pack: '#5e5040', reaction: 'slump', shirt: '#6b7a5a' }));
+  people.push(P(5000, { group: 'photo', reaction: 'leave', leaveDir: -1, shirt: '#9a7a6a', thought: 'they\'ll remember the rain instead.' }));
+  people.push(P(5016, { group: 'photo', reaction: 'leave', leaveDir: -1, shirt: '#6a7a8a', hair: '#8a6a40', dress: true }));
+  props.push({ type: 'tripod', x: 5058 });
+
+  // --- alpine hut ---
+  people.push(P(5750, { stroll: [5700, 5960], speed: 8, pack: '#5a4a3a', reaction: 'hood', leaveDir: 1, shirt: '#7a4a44' }));
+  props.push({ type: 'hut', x: 6200 });
+  props.push({ type: 'bench', x: 6262 });
+  people.push(P(6262, { pose: 'sit', seat: 8, dir: -1, reaction: 'stay', hair: '#c9c6c0', shirt: '#6e6a7a', thought: 'they didn\'t mind. they just sat with me for a while.' }));
+
+  // --- summit ---
+  props.push({ type: 'cairn', x: PEAK_X });
+
+  // --- trees ---
+  for (const x of [70, 280, 560, 800, 1010, 1340, 1700, 1760, 1880, 2620, 2700, 2960, 3580])
+    trees.push({ x, kind: 'round', s: 0.85 + rnd() * 0.4 });
+  for (let x = 3620; x < 5400; x += 28 + rnd() * 55) trees.push({ x, kind: 'pine', s: 0.85 + rnd() * 0.65 });
+  for (let x = 5420; x < 6800; x += 70 + rnd() * 130) {
+    if (x > 6130 && x < 6310) continue;
+    trees.push({ x, kind: 'pine', s: 0.55 + rnd() * 0.4 });
+  }
+  for (const t of trees) t.col = t.kind === 'pine'
+    ? mix(hex('#3f5045'), hex('#56625c'), clamp((t.x - 3600) / 3200, 0, 1))
+    : mix(hex('#5f7352'), hex('#6a7055'), rnd());
+
+  return { props, people, trees, groundProps, boxProps, kites };
+}
+
+// ---------- state ----------
+let G;
+function reset() {
+  const cx = 260;
+  G = Object.assign({
+    t: 0,
+    cloud: { x: cx, y: groundY(cx) - 300, vx: 0, vy: 0, rainT: 0, blink: 3 },
+    cam: { x: 0, y: 0 },
+    drops: [], splashes: [], count: 0,
+    thoughts: [], said: new Set(),
+    ending: null, fade: 0, hint: 0, moved: false,
+    raining: false, rainAcc: 0, musicT: 2, windT: 0, sighCD: 0,
+  }, buildWorld());
+  G.cam.x = G.cloud.x - viewW() * 0.42;
+  G.cam.y = G.cloud.y - viewH() * 0.38;
+  say("i'm a little raincloud.");
+  say("i think i'm meant to go up.");
+}
+
+function say(text, key) {
+  key = key || text;
+  if (G.said.has(key)) return;
+  G.said.add(key);
+  G.thoughts.push({ text, t: 0, dur: Math.max(3.2, 1.8 + text.length * 0.06) });
+}
+
+// ---------- audio ----------
+let AC = null, master, rainGain, windGain, musicIn, muted = false, lastRainSound = null;
+const NOTES = [220, 261.63, 293.66, 329.63, 392, 440, 523.25];
+
+function initAudio() {
+  if (AC) { if (AC.state === 'suspended') AC.resume(); return; }
+  try { AC = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { return; }
+  master = AC.createGain(); master.gain.value = muted ? 0 : 0.8; master.connect(AC.destination);
+  const buf = AC.createBuffer(1, AC.sampleRate * 2, AC.sampleRate);
+  const d = buf.getChannelData(0);
+  for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+  const noise = (freq) => {
+    const s = AC.createBufferSource(); s.buffer = buf; s.loop = true;
+    const f = AC.createBiquadFilter(); f.type = 'lowpass'; f.frequency.value = freq;
+    const g = AC.createGain(); g.gain.value = 0;
+    s.connect(f).connect(g).connect(master); s.start();
+    return g;
+  };
+  rainGain = noise(1500);
+  windGain = noise(320);
+  // a soft echo for the music
+  const echo = AC.createDelay(1); echo.delayTime.value = 0.42;
+  const fb = AC.createGain(); fb.gain.value = 0.38;
+  const lp = AC.createBiquadFilter(); lp.frequency.value = 1600;
+  echo.connect(lp).connect(fb).connect(echo); lp.connect(master);
+  musicIn = AC.createGain(); musicIn.connect(master); musicIn.connect(echo);
+}
+
+function note(freq, dur, vol, delay = 0) {
+  if (!AC) return;
+  const t = AC.currentTime + delay;
+  const o = AC.createOscillator(); o.type = 'sine'; o.frequency.value = freq;
+  const g = AC.createGain();
+  g.gain.setValueAtTime(0, t);
+  g.gain.linearRampToValueAtTime(vol, t + 0.08);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  o.connect(g).connect(musicIn); o.start(t); o.stop(t + dur + 0.1);
+}
+
+function playPhrase() {
+  const r = Math.random();
+  const n = NOTES[Math.floor(Math.random() * NOTES.length)];
+  if (r < 0.15) note(110, 6, 0.05);
+  note(n, 3.2, 0.045);
+  if (r > 0.65) note(NOTES[Math.floor(Math.random() * 4)], 3, 0.035, 0.6);
+}
+
+function sigh() {
+  if (G.sighCD > 0) return;
+  G.sighCD = 0.6;
+  note(392, 1.2, 0.04); note(329.63, 1.6, 0.04, 0.28);
+}
+
+function toggleMute() {
+  muted = !muted;
+  if (master) master.gain.setTargetAtTime(muted ? 0 : 0.8, AC.currentTime, 0.1);
+}
+
+// ---------- input ----------
+const keys = {};
+const pointer = { active: false, x: 0, y: 0 };
+addEventListener('keydown', e => {
+  initAudio();
+  const k = e.key.toLowerCase();
+  if (['arrowleft', 'arrowright', 'arrowup', 'arrowdown', ' '].includes(k)) e.preventDefault();
+  keys[k] = true;
+  if (e.repeat) return;
+  if (k === 'm') toggleMute();
+  if (k === 'r' && G.ending && G.fade > 0.6) reset();
+});
+addEventListener('keyup', e => { keys[e.key.toLowerCase()] = false; });
+addEventListener('blur', () => { for (const k in keys) keys[k] = false; pointer.active = false; });
+cv.addEventListener('pointerdown', e => {
+  initAudio();
+  if (G.ending && G.fade > 0.9) { reset(); return; }
+  pointer.active = true; pointer.x = e.clientX; pointer.y = e.clientY;
+  cv.setPointerCapture(e.pointerId);
+});
+cv.addEventListener('pointermove', e => { pointer.x = e.clientX; pointer.y = e.clientY; });
+const pointerUp = () => { pointer.active = false; };
+cv.addEventListener('pointerup', pointerUp);
+cv.addEventListener('pointercancel', pointerUp);
+
+// ---------- update ----------
+function update(dt) {
+  G.t += dt;
+  G.sighCD -= dt;
+  const c = G.cloud;
+
+  // movement
+  let ax = 0, ay = 0;
+  if (keys.arrowleft || keys.a) ax -= 1;
+  if (keys.arrowright || keys.d) ax += 1;
+  if (keys.arrowup || keys.w) ay -= 1;
+  if (keys.arrowdown || keys.s) ay += 1;
+  let rain = !!keys[' '];
+  if (pointer.active) {
+    const wx = pointer.x / SCALE + G.cam.x, wy = pointer.y / SCALE + G.cam.y - 70;
+    const dx = wx - c.x, dy = wy - c.y, d = Math.hypot(dx, dy);
+    if (d > 20) { const f = Math.min(1, d / 140); ax += dx / d * f; ay += dy / d * f; }
+    rain = true;
+  }
+  if (ax || ay || rain) G.moved = true;
+  const ACC = 700, MAX = 230;
+  c.vx += ax * ACC * dt; c.vy += ay * ACC * dt;
+  const damp = Math.exp(-2.4 * dt);
+  c.vx *= damp; c.vy *= damp;
+  const sp = Math.hypot(c.vx, c.vy);
+  if (sp > MAX) { c.vx *= MAX / sp; c.vy *= MAX / sp; }
+  c.x = clamp(c.x + c.vx * dt, 120, PEAK_X + 160);
+  c.y += c.vy * dt;
+  const gTop = Math.min(groundY(c.x - 70), groundY(c.x), groundY(c.x + 70));
+  const low = gTop - 95, high = gTop - 620;
+  if (c.y > low) { c.y = low; if (c.vy > 0) c.vy = 0; }
+  if (c.y < high) { c.y = high; if (c.vy < 0) c.vy = 0; }
+  c.rainT = lerp(c.rainT, rain ? 1 : 0, 1 - Math.exp(-4 * dt));
+  c.blink -= dt;
+  if (c.blink < -0.14) c.blink = 2.5 + Math.random() * 3;
+
+  // zone thoughts
+  if (c.x > 500) say('they were having such a nice day.');
+  if (c.x > 1850) say('maybe someone here needs me.');
+  if (c.x > 3650) say("i don't think anyone wanted me here.");
+  if (c.x > 5450) say("it's quieter up here.");
+  if (c.x > 7300) say("it's so cold.");
+  if (!G.ending && c.x > PEAK_X - 80) {
+    G.ending = { t: 0 };
+    G.thoughts = [];
+    say('oh.');
+    say("there's no one up here.");
+    say('i suppose this is the top.');
+  }
+
+  // rain / snow
+  const snowy = c.x > 7300;
+  G.raining = rain;
+  if (rain) {
+    G.rainAcc += dt * (snowy ? 45 : 140);
+    while (G.rainAcc >= 1) {
+      G.rainAcc -= 1;
+      const d = {
+        x: c.x + (Math.random() - 0.5) * 110,
+        y: c.y + 22 + Math.random() * 10,
+        snow: snowy, ph: Math.random() * 6,
+      };
+      d.vx = c.vx * 0.4 + (snowy ? 0 : 12);
+      d.vy = snowy ? 50 + Math.random() * 30 : 380 + Math.random() * 120;
+      if (G.drops.length < 900) G.drops.push(d);
+    }
+  }
+
+  for (let i = G.drops.length - 1; i >= 0; i--) {
+    const d = G.drops[i];
+    if (d.snow) {
+      d.x += (d.vx * 0.3 + Math.sin(G.t * 2 + d.ph) * 18) * dt;
+      d.y += d.vy * dt;
+    } else {
+      d.vy = Math.min(d.vy + 400 * dt, 720);
+      d.x += d.vx * dt; d.y += d.vy * dt;
+    }
+    let dead = false;
+    const gy = groundY(d.x);
+    if (d.y >= gy) {
+      dead = true;
+      if (!d.snow) splash(d.x, gy);
+      for (const pr of G.groundProps) if (d.x > pr.x0 && d.x < pr.x1) pr.onRain();
+    } else {
+      for (const p of G.people) {
+        if (p.alpha < 0.3) continue;
+        const dx = d.x - p.x;
+        if (Math.abs(dx) > 16) continue;
+        const py = groundY(p.x);
+        if (p.umbrella && Math.abs(dx - 3.5 * p.dir) < 12 && d.y > py - 37) {
+          dead = true; splash(d.x, d.y); break;
+        }
+        const s = p.kid ? 0.68 : 1;
+        const top = py - (p.dog ? 13 : p.pose === 'sit' ? p.seat + 18 : 26) * s;
+        if (Math.abs(dx) < (p.dog ? 10 : 6) && d.y > top) {
+          dead = true;
+          p.wet = Math.min(1, p.wet + 0.03);
+          hitPerson(p);
+          if (!d.snow) splash(d.x, d.y);
+          break;
+        }
+      }
+      for (const pr of G.boxProps)
+        if (d.x > pr.x0 && d.x < pr.x1 && d.y > pr.y0 && d.y < pr.y1) pr.onRain();
+    }
+    if (dead) { G.drops[i] = G.drops[G.drops.length - 1]; G.drops.pop(); }
+  }
+
+  for (let i = G.splashes.length - 1; i >= 0; i--) {
+    const s = G.splashes[i];
+    s.life -= dt; s.vy += 500 * dt; s.x += s.vx * dt; s.y += s.vy * dt;
+    if (s.life <= 0) { G.splashes[i] = G.splashes[G.splashes.length - 1]; G.splashes.pop(); }
+  }
+
+  for (const p of G.people) updatePerson(p, dt);
+  for (const k of G.kites) updateKite(k, dt);
+  for (const pr of G.props) if (pr.gone) pr.a = Math.max(0, pr.a - dt * 0.3);
+
+  // thoughts
+  if (G.thoughts.length) {
+    const th = G.thoughts[0];
+    th.t += dt;
+    if (th.t > th.dur + 0.5) G.thoughts.shift();
+  }
+  // hint fades in after the intro, out once you've been playing a while
+  const hintTarget = G.t > 2 && !(G.moved && G.t > 16) ? 1 : 0;
+  G.hint = lerp(G.hint, hintTarget, 1 - Math.exp(-2 * dt));
+
+  if (G.ending) {
+    G.ending.t += dt;
+    if (G.ending.t > 4 && !G.thoughts.length) G.fade = Math.min(1, G.fade + dt / 5);
+  }
+
+  // camera
+  const k = 1 - Math.exp(-2.5 * dt);
+  G.cam.x = lerp(G.cam.x, c.x - viewW() * 0.42, k);
+  G.cam.y = lerp(G.cam.y, c.y - viewH() * 0.38, k);
+
+  // audio
+  if (AC) {
+    const want = rain ? (snowy ? 0.04 : 0.13) : 0;
+    if (want !== lastRainSound) { rainGain.gain.setTargetAtTime(want, AC.currentTime, 0.25); lastRainSound = want; }
+    G.windT -= dt;
+    if (G.windT <= 0) {
+      G.windT = 0.5;
+      const alt = clamp(-c.y / 3300, 0, 1);
+      windGain.gain.setTargetAtTime(0.015 + alt * 0.06, AC.currentTime, 0.5);
+    }
+    G.musicT -= dt;
+    if (G.musicT <= 0) {
+      playPhrase();
+      G.musicT = 2.2 + Math.random() * 2.8 + Math.floor(c.x / ZONE_W) * 0.4;
+    }
+  }
+}
+
+function splash(x, y) {
+  if (G.splashes.length > 400) return;
+  for (let i = 0; i < 2; i++)
+    G.splashes.push({ x, y: y - 1, vx: (Math.random() - 0.5) * 70, vy: -60 - Math.random() * 70, life: 0.3 });
+}
+
+function hitPerson(p) {
+  if (p.hit) return;
+  p.hit = true; p.state = 'noticed'; p.t = 0; p.bubble = 2.4;
+  G.count++;
+  sigh();
+  if (p.kite) p.kite.falling = true;
+  if (G.count === 1) say('sorry.');
+  if (G.count === 8) say('i keep doing this.');
+  if (G.count === 16) say('i wish rain was a nicer thing to be.');
+  if (p.thought) say(p.thought);
+  if (p.group) for (const q of G.people) if (q.group === p.group) hitPerson(q);
+}
+
+function updatePerson(p, dt) {
+  p.moving = false;
+  if (p.bubble > 0) p.bubble -= dt;
+  p.shakeX = 0;
+  if (p.state === 'idle') {
+    if (p.stroll) {
+      p.x += p.dir * p.speed * dt; p.moving = true;
+      if (p.x < p.stroll[0]) { p.x = p.stroll[0]; p.dir = 1; }
+      if (p.x > p.stroll[1]) { p.x = p.stroll[1]; p.dir = -1; }
+    }
+  } else if (p.state === 'noticed') {
+    p.t += dt; p.lookUp = true;
+    if (p.dog && p.t < 1) p.shakeX = Math.sin(p.t * 70) * 1.2;
+    if (p.t > 1.2) { p.state = 'react'; p.t = 0; p.lookUp = false; startReaction(p); }
+  } else if (p.state === 'react') {
+    p.t += dt;
+    const r = p.reaction;
+    if (r === 'walkHome' || r === 'shake') {
+      const dx = p.home - p.x;
+      if (Math.abs(dx) < 3) p.state = 'gone';
+      else {
+        p.dir = Math.sign(dx);
+        p.x += p.dir * Math.min(Math.abs(dx), (r === 'shake' ? 55 : 30) * dt);
+        p.moving = true;
+      }
+    } else if (r === 'leave' || r === 'hood') {
+      p.dir = p.leaveDir;
+      p.x += p.dir * (r === 'hood' ? 13 : 26) * dt; p.moving = true;
+      if (p.t > 6) p.alpha = Math.max(0, p.alpha - dt * 0.35);
+    } else if (r === 'together') {
+      const dx = p.meet - p.x;
+      if (Math.abs(dx) > 1) { p.dir = Math.sign(dx); p.x += p.dir * 10 * dt; p.moving = true; }
+      else p.slump = true;
+    }
+  } else if (p.state === 'gone') {
+    p.alpha = Math.max(0, p.alpha - dt * 1.2);
+  }
+  if (p.moving) p.walk += dt;
+}
+
+function startReaction(p) {
+  switch (p.reaction) {
+    case 'umbrella': p.umbrella = true; break;
+    case 'slump': p.slump = true; break;
+    case 'stay': p.lookUp = true; break;
+    case 'hood': p.hood = true; break;
+    case 'leave': p.pose = 'stand'; break;
+  }
+  if (p.blanket) p.blanket.gone = true;
+}
+
+function updateKite(k, dt) {
+  const kgy = groundY(k.kid.x);
+  if (!k.falling) {
+    k.x = k.kid.x + 58 + Math.sin(G.t * 0.7) * 6;
+    k.y = kgy - 118 + Math.sin(G.t * 1.3) * 7;
+    k.rot = Math.sin(G.t * 1.1) * 0.15;
+  } else if (!k.landed) {
+    k.vy = Math.min(k.vy + 30 * dt, 60);
+    k.y += k.vy * dt;
+    k.x += Math.sin(G.t * 2) * 20 * dt;
+    k.rot += dt * 1.5;
+    if (k.y >= groundY(k.x) - 3) { k.y = groundY(k.x) - 3; k.landed = true; k.rot = 1.4; }
+  }
+}
+
+// ---------- drawing ----------
+function palette() {
+  const p = clamp(G.cloud.x / ZONE_W - 0.3, 0, 4);
+  const i0 = Math.floor(p), i1 = Math.min(4, i0 + 1), f = p - i0;
+  const out = {};
+  for (const k in PAL[0]) out[k] = mix(hex(PAL[i0][k]), hex(PAL[i1][k]), f);
+  return out;
+}
+
+function drawRange(par, base, amp, col, seed) {
+  const yOff = clamp(-G.cam.y, 0, 4000) * par * 0.3 * SCALE;
+  ctx.fillStyle = col;
+  ctx.beginPath(); ctx.moveTo(0, H);
+  for (let sx = 0; sx <= W + 8; sx += 8) {
+    const wx = sx / SCALE + G.cam.x * par;
+    const h = amp * (0.55 + 0.3 * Math.sin(wx * 0.0023 + seed) + 0.15 * Math.sin(wx * 0.0071 + seed * 2));
+    ctx.lineTo(sx, H * base - h * SCALE + yOff);
+  }
+  ctx.lineTo(W, H); ctx.closePath(); ctx.fill();
+}
+
+const PUFFS = [[0, 0, 32], [-32, 8, 24], [32, 8, 25], [-16, -16, 24], [16, -19, 27], [-50, 17, 15], [50, 18, 16], [0, 16, 26]];
+function puffs(x, y, sc, col) {
+  ctx.fillStyle = col;
+  ctx.beginPath();
+  for (const [px, py, r] of PUFFS) { ctx.moveTo(x + px * sc + r * sc, y + py * sc); ctx.arc(x + px * sc, y + py * sc, r * sc, 0, Math.PI * 2); }
+  ctx.fill();
+}
+
+function drawCloud() {
+  const c = G.cloud;
+  const bob = Math.sin(G.t * 1.4) * 4;
+  const x = c.x, y = c.y + bob + c.rainT * 3;
+  const base = mix([238, 240, 244], [166, 172, 186], c.rainT);
+  const shade = mix(base, [90, 96, 110], 0.35);
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.scale(1 + c.rainT * 0.03, 1 - c.rainT * 0.06);
+  puffs(0, 6, 1, rgb(shade));
+  puffs(0, 0, 1, rgb(base));
+  // face
+  const look = clamp(c.vx / 230, -1, 1) * 3;
+  const blinking = c.blink < 0;
+  ctx.fillStyle = ctx.strokeStyle = 'rgba(45,48,58,0.85)';
+  ctx.lineWidth = 1.6; ctx.lineCap = 'round';
+  for (const ex of [-11, 11]) {
+    if (blinking || c.rainT > 0.6) {
+      ctx.beginPath(); ctx.arc(ex + look, 6, 3, 0.15 * Math.PI, 0.85 * Math.PI); ctx.stroke();
+    } else {
+      ctx.beginPath(); ctx.arc(ex + look, 6 + c.rainT * 2, 2.6, 0, Math.PI * 2); ctx.fill();
+    }
+  }
+  ctx.beginPath(); ctx.arc(look, 22, 5, 1.2 * Math.PI, 1.8 * Math.PI); ctx.stroke();
+  ctx.restore();
+}
+
+function drawPerson(p) {
+  if (p.alpha <= 0.01) return;
+  const gy = groundY(p.x);
+  if (p.dog) return drawDog(p, gy);
+  ctx.save();
+  ctx.translate(p.x + p.shakeX, gy);
+  ctx.globalAlpha = p.alpha;
+  const s = p.kid ? 0.68 : 1;
+  ctx.scale(p.dir * s, s);
+  const shirt = rgb(mix(p.shirtC, WET, p.wet * 0.4));
+  const pants = rgb(mix(p.pantsC, WET, p.wet * 0.4));
+  const skin = rgb(p.skinC), hair = rgb(mix(p.hairC, WET, p.wet * 0.3));
+  ctx.lineCap = 'round';
+  let headX = 0, headY;
+  if (p.pose === 'sit') {
+    const hip = -p.seat - 2;
+    ctx.strokeStyle = pants; ctx.lineWidth = 2.4;
+    ctx.beginPath(); ctx.moveTo(0, hip); ctx.lineTo(6, hip);
+    ctx.lineTo(p.seat > 0 ? 7 : 10, p.seat > 0 ? 0 : -1); ctx.stroke();
+    if (p.pack) { ctx.fillStyle = rgb(mix(p.packC, WET, p.wet * 0.4)); ctx.fillRect(-8, hip - 8, 5, 8); }
+    ctx.fillStyle = shirt;
+    if (p.slump) {
+      ctx.save(); ctx.translate(0, hip); ctx.rotate(0.3); ctx.fillRect(-3, -10, 6, 10); ctx.restore();
+      headX = 3.5; headY = hip - 11.5;
+    } else { ctx.fillRect(-3, hip - 10, 6, 10); headY = hip - 13.5; }
+    ctx.strokeStyle = shirt; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo(1 + headX * 0.4, hip - 8); ctx.lineTo(5, hip - 3); ctx.stroke();
+  } else {
+    const w = p.moving ? Math.sin(p.walk * 9) * 3 : 0;
+    if (p.dress) {
+      ctx.fillStyle = shirt;
+      ctx.beginPath(); ctx.moveTo(-6, 0); ctx.lineTo(6, 0); ctx.lineTo(2.6, -18); ctx.lineTo(-2.6, -18); ctx.closePath(); ctx.fill();
+    } else {
+      ctx.strokeStyle = pants; ctx.lineWidth = 2.4;
+      ctx.beginPath(); ctx.moveTo(-1, -9); ctx.lineTo(-1 - w, 0); ctx.moveTo(1, -9); ctx.lineTo(1 + w, 0); ctx.stroke();
+      ctx.fillStyle = shirt; ctx.fillRect(-3.2, -18.5, 6.4, 10);
+    }
+    if (p.pack) { ctx.fillStyle = rgb(mix(p.packC, WET, p.wet * 0.4)); ctx.fillRect(-7.5, -18, 4.5, 8); }
+    headY = p.slump ? -19.5 : -22;
+    headX = p.slump ? 1.5 : 0;
+    ctx.strokeStyle = shirt; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo(0.5, -17);
+    if (p.umbrella) ctx.lineTo(3.5, -22);
+    else if (p.kite && !p.kite.falling) ctx.lineTo(5, -20);
+    else ctx.lineTo(1.5 - w * 0.4, -10);
+    ctx.stroke();
+    if (p.umbrella) {
+      ctx.strokeStyle = '#3a3a40'; ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(3.5, -20); ctx.lineTo(3.5, -36); ctx.stroke();
+      ctx.fillStyle = rgb(p.umbC);
+      ctx.beginPath(); ctx.arc(3.5, -34, 12, Math.PI, Math.PI * 2); ctx.closePath(); ctx.fill();
+    }
+  }
+  // head
+  if (p.hood) {
+    ctx.fillStyle = shirt; ctx.beginPath(); ctx.arc(headX, headY, 4.8, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = skin; ctx.beginPath(); ctx.arc(headX + 1.8, headY + 0.3, 2.4, 0, Math.PI * 2); ctx.fill();
+  } else {
+    ctx.fillStyle = skin; ctx.beginPath(); ctx.arc(headX, headY, 3.7, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = hair;
+    ctx.beginPath(); ctx.arc(headX, headY - 0.5, 3.9, Math.PI, Math.PI * 2); ctx.fill();
+    ctx.fillRect(headX - 3.9, headY - 0.6, 2, 2.8);
+    if (p.hat) {
+      ctx.fillStyle = '#6b5a3e';
+      ctx.fillRect(headX - 6, headY - 3.5, 12, 1.6);
+      ctx.fillRect(headX - 3.4, headY - 7, 6.8, 3.8);
+    }
+  }
+  ctx.fillStyle = 'rgba(40,40,45,0.9)';
+  ctx.beginPath();
+  ctx.arc(headX + 2, headY + (p.lookUp ? -1.4 : p.slump ? 0.9 : 0), 0.65, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+  drawBubble(p, gy - (p.umbrella ? 50 : p.pose === 'sit' ? p.seat + 28 : 33) * s);
+}
+
+function drawDog(p, gy) {
+  ctx.save();
+  ctx.translate(p.x + p.shakeX, gy);
+  ctx.globalAlpha = p.alpha;
+  ctx.scale(p.dir, 1);
+  const col = rgb(mix(p.shirtC, WET, p.wet * 0.4));
+  const w = p.moving ? Math.sin(p.walk * 14) * 1.5 : 0;
+  ctx.strokeStyle = col; ctx.lineWidth = 1.8; ctx.lineCap = 'round';
+  ctx.beginPath();
+  for (const [lx, ph] of [[-5, 1], [-3, -1], [4, -1], [6, 1]]) { ctx.moveTo(lx, -4); ctx.lineTo(lx + w * ph, 0); }
+  ctx.moveTo(-7, -7);
+  ctx.lineTo(-11, p.hit ? -3 : -11 + Math.sin(G.t * 12) * 2);
+  ctx.stroke();
+  ctx.fillStyle = col;
+  ctx.beginPath(); ctx.ellipse(0, -6.5, 7.5, 3.6, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(8, p.hit ? -8 : -10, 3, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = 'rgba(60,45,35,1)';
+  ctx.beginPath(); ctx.ellipse(6.8, p.hit ? -7 : -9.5, 1.3, 2.4, 0.3, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+  drawBubble(p, gy - 20);
+}
+
+function drawBubble(p, y) {
+  if (p.bubble <= 0) return;
+  ctx.save();
+  ctx.globalAlpha = Math.min(1, p.bubble) * p.alpha * 0.9;
+  ctx.fillStyle = '#f4f4f6';
+  ctx.font = 'italic 11px Georgia, serif';
+  ctx.textAlign = 'center';
+  ctx.fillText('…', p.x, y);
+  ctx.restore();
+}
+
+function drawTree(t) {
+  const gy = groundY(t.x) + 4;
+  ctx.save(); ctx.translate(t.x, gy); ctx.scale(t.s, t.s);
+  const col = rgb(t.col), dark = rgb(mix(t.col, [30, 35, 40], 0.3));
+  ctx.fillStyle = '#4e4238';
+  if (t.kind === 'pine') {
+    ctx.fillRect(-1.5, -7, 3, 7);
+    ctx.fillStyle = dark;
+    ctx.beginPath(); ctx.moveTo(-13, -6); ctx.lineTo(13, -6); ctx.lineTo(0, -27); ctx.fill();
+    ctx.fillStyle = col;
+    ctx.beginPath(); ctx.moveTo(-10, -18); ctx.lineTo(10, -18); ctx.lineTo(0, -37); ctx.fill();
+    ctx.beginPath(); ctx.moveTo(-7, -29); ctx.lineTo(7, -29); ctx.lineTo(0, -47); ctx.fill();
+  } else {
+    ctx.fillRect(-2, -15, 4, 15);
+    ctx.fillStyle = dark;
+    ctx.beginPath(); ctx.arc(-7, -19, 8, 0, 7); ctx.arc(7, -19, 8, 0, 7); ctx.fill();
+    ctx.fillStyle = col;
+    ctx.beginPath(); ctx.arc(0, -25, 11, 0, 7); ctx.fill();
+  }
+  ctx.restore();
+}
+
+function drawProp(pr) {
+  const x = pr.x, gy = groundY(x);
+  switch (pr.type) {
+    case 'house': {
+      const w = 64, h = 42;
+      ctx.fillStyle = '#6b625a'; ctx.fillRect(x - w / 2 - 2, gy - 4, w + 4, 40);
+      ctx.fillStyle = pr.walls; ctx.fillRect(x - w / 2, gy - h, w, h + 4);
+      ctx.fillStyle = '#5e4a46'; ctx.fillRect(x + 14, gy - h - 26, 7, 18);
+      ctx.fillStyle = '#6d4f4a';
+      ctx.beginPath(); ctx.moveTo(x - w / 2 - 6, gy - h); ctx.lineTo(x + w / 2 + 6, gy - h); ctx.lineTo(x, gy - h - 26); ctx.fill();
+      ctx.fillStyle = '#4d3d36'; ctx.fillRect(x + 8, gy - 21, 11, 21);
+      ctx.fillStyle = 'rgba(233,199,123,0.75)';
+      ctx.fillRect(x - 22, gy - 31, 12, 10); ctx.fillRect(x - 4, gy - 31, 8, 10);
+      break;
+    }
+    case 'barn': {
+      const w = 92, h = 52;
+      ctx.fillStyle = '#5f5650'; ctx.fillRect(x - w / 2 - 2, gy - 4, w + 4, 40);
+      ctx.fillStyle = '#8a5048'; ctx.fillRect(x - w / 2, gy - h, w, h + 4);
+      ctx.fillStyle = '#5c3a36';
+      ctx.beginPath(); ctx.moveTo(x - w / 2 - 5, gy - h); ctx.lineTo(x - w / 4, gy - h - 22);
+      ctx.lineTo(x + w / 4, gy - h - 22); ctx.lineTo(x + w / 2 + 5, gy - h); ctx.fill();
+      ctx.fillStyle = '#6e3e38'; ctx.fillRect(x - 13, gy - 32, 26, 32);
+      ctx.strokeStyle = '#d8cfc4'; ctx.lineWidth = 1.5;
+      ctx.strokeRect(x - 13, gy - 32, 26, 32);
+      ctx.beginPath(); ctx.moveTo(x - 13, gy - 32); ctx.lineTo(x + 13, gy); ctx.moveTo(x + 13, gy - 32); ctx.lineTo(x - 13, gy); ctx.stroke();
+      break;
+    }
+    case 'hut': {
+      const w = 60, h = 34;
+      ctx.fillStyle = '#5b5650'; ctx.fillRect(x - w / 2 - 2, gy - 4, w + 4, 40);
+      ctx.fillStyle = '#7a5f4a'; ctx.fillRect(x - w / 2, gy - h, w, h + 4);
+      ctx.fillStyle = '#5a5452'; ctx.fillRect(x + 12, gy - h - 24, 7, 18);
+      ctx.fillStyle = '#4a3a34';
+      ctx.beginPath(); ctx.moveTo(x - w / 2 - 6, gy - h); ctx.lineTo(x + w / 2 + 6, gy - h); ctx.lineTo(x, gy - h - 22); ctx.fill();
+      ctx.fillStyle = 'rgba(233,199,123,0.8)'; ctx.fillRect(x - 18, gy - 24, 10, 9);
+      ctx.fillStyle = '#3e302a'; ctx.fillRect(x + 4, gy - 19, 10, 19);
+      for (let i = 0; i < 6; i++) {
+        const f = (G.t * 0.25 + i / 6) % 1;
+        ctx.fillStyle = `rgba(220,222,226,${0.35 * (1 - f)})`;
+        ctx.beginPath(); ctx.arc(x + 15 + f * 30 + Math.sin(f * 6 + i) * 4, gy - h - 26 - f * 70, 4 + f * 9, 0, 7); ctx.fill();
+      }
+      break;
+    }
+    case 'busstop':
+      ctx.strokeStyle = '#4a4a50'; ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.moveTo(x, gy); ctx.lineTo(x, gy - 34); ctx.stroke();
+      ctx.fillStyle = '#7a8aa0'; ctx.beginPath(); ctx.arc(x, gy - 36, 5, 0, 7); ctx.fill();
+      break;
+    case 'blanket':
+      if (pr.a <= 0) break;
+      ctx.globalAlpha = pr.a;
+      ctx.fillStyle = '#a0605a'; ctx.fillRect(x - 26, gy - 2, 52, 3);
+      ctx.fillStyle = '#c99a90'; for (let i = -24; i < 26; i += 8) ctx.fillRect(x + i, gy - 2, 4, 3);
+      ctx.fillStyle = '#8a6a48'; ctx.fillRect(x - 4, gy - 8, 9, 6);
+      ctx.globalAlpha = 1;
+      break;
+    case 'arch':
+      ctx.strokeStyle = '#e8e6e2'; ctx.lineWidth = 2.5;
+      ctx.beginPath(); ctx.moveTo(x - 18, gy); ctx.lineTo(x - 18, gy - 34);
+      ctx.arc(x, gy - 34, 18, Math.PI, 0); ctx.lineTo(x + 18, gy); ctx.stroke();
+      ctx.fillStyle = '#c99aa0';
+      for (let a = 0; a <= 8; a++) {
+        const an = Math.PI + a / 8 * Math.PI;
+        ctx.beginPath(); ctx.arc(x + Math.cos(an) * 18, gy - 34 + Math.sin(an) * 18, 2.2, 0, 7); ctx.fill();
+      }
+      break;
+    case 'fence': {
+      ctx.strokeStyle = '#7a6a58'; ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      for (let fx = pr.x0; fx <= pr.x1; fx += 26) { const g = groundY(fx); ctx.moveTo(fx, g); ctx.lineTo(fx, g - 14); }
+      for (const hy of [5, 11]) {
+        ctx.moveTo(pr.x0, groundY(pr.x0) - hy);
+        for (let fx = pr.x0; fx <= pr.x1; fx += 26) ctx.lineTo(fx, groundY(fx) - hy);
+      }
+      ctx.stroke();
+      break;
+    }
+    case 'washing': {
+      const g0 = groundY(pr.x0), g1 = groundY(pr.x1);
+      ctx.strokeStyle = '#5a5048'; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.moveTo(pr.x0, g0); ctx.lineTo(pr.x0, g0 - 32); ctx.moveTo(pr.x1, g1); ctx.lineTo(pr.x1, g1 - 32); ctx.stroke();
+      const sag = 8;
+      ctx.strokeStyle = '#d8d4cc'; ctx.lineWidth = 0.8;
+      ctx.beginPath(); ctx.moveTo(pr.x0, g0 - 32);
+      ctx.quadraticCurveTo((pr.x0 + pr.x1) / 2, (g0 + g1) / 2 - 32 + sag * 2, pr.x1, g1 - 32); ctx.stroke();
+      const cols = ['#c9b7a8', '#a8b7c4', '#d0c8b0', '#b8a8b8'];
+      cols.forEach((c, i) => {
+        const f = 0.2 + i * 0.2;
+        const cx = lerp(pr.x0, pr.x1, f), cy = lerp(g0, g1, f) - 32 + sag * 4 * f * (1 - f);
+        ctx.save(); ctx.translate(cx, cy);
+        ctx.rotate(Math.sin(G.t * 2 + i) * 0.15 * (1 - pr.wet));
+        ctx.fillStyle = rgb(mix(hex(c), WET, pr.wet * 0.5));
+        ctx.fillRect(-5, 0, 10, 12 + pr.wet * 3);
+        ctx.restore();
+      });
+      break;
+    }
+    case 'wheat': {
+      const col = rgb(mix([168, 150, 96], [112, 142, 82], pr.water));
+      ctx.strokeStyle = col; ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      for (let wx = pr.x0; wx < pr.x1; wx += 6) {
+        const g = groundY(wx), h = 9 + ((wx * 7) % 5) + pr.water * 4;
+        ctx.moveTo(wx, g + 2); ctx.lineTo(wx + Math.sin(G.t * 1.5 + wx * 0.05) * 1.5, g - h);
+      }
+      ctx.stroke();
+      break;
+    }
+    case 'rock':
+      ctx.fillStyle = '#7a7c78';
+      ctx.beginPath(); ctx.ellipse(x, gy - 2, 11, 7, 0, 0, 7); ctx.fill();
+      break;
+    case 'tripod':
+      ctx.strokeStyle = '#3a3a3e'; ctx.lineWidth = 1.2;
+      ctx.beginPath(); ctx.moveTo(x, gy - 16); ctx.lineTo(x - 5, gy); ctx.moveTo(x, gy - 16); ctx.lineTo(x + 5, gy);
+      ctx.moveTo(x, gy - 16); ctx.lineTo(x + 1, gy); ctx.stroke();
+      ctx.fillStyle = '#2e2e32'; ctx.fillRect(x - 4, gy - 21, 8, 5); ctx.fillRect(x - 7, gy - 20, 3, 3);
+      break;
+    case 'bench':
+      ctx.strokeStyle = '#5e4a3a'; ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(x - 13, gy - 8); ctx.lineTo(x + 13, gy - 8);
+      ctx.moveTo(x - 10, gy - 8); ctx.lineTo(x - 10, gy); ctx.moveTo(x + 10, gy - 8); ctx.lineTo(x + 10, gy);
+      ctx.moveTo(x + 13, gy - 8); ctx.lineTo(x + 14, gy - 18);
+      ctx.stroke();
+      break;
+    case 'cairn': {
+      ctx.fillStyle = '#7e7f7c';
+      [[0, -3, 10, 4], [1, -9, 8, 3.4], [-1, -14, 6, 3], [0, -18.5, 4, 2.4]].forEach(([dx, dy, rx, ry]) => {
+        ctx.beginPath(); ctx.ellipse(x + dx, gy + dy, rx, ry, 0, 0, 7); ctx.fill();
+      });
+      ctx.strokeStyle = '#4a4a4e'; ctx.lineWidth = 1.4;
+      ctx.beginPath(); ctx.moveTo(x + 18, gy); ctx.lineTo(x + 18, gy - 44); ctx.stroke();
+      ctx.fillStyle = '#9a7a78';
+      ctx.beginPath(); ctx.moveTo(x + 18, gy - 44);
+      ctx.quadraticCurveTo(x + 28, gy - 44 + Math.sin(G.t * 3) * 3, x + 38, gy - 40);
+      ctx.lineTo(x + 18, gy - 34); ctx.fill();
+      break;
+    }
+  }
+}
+
+function drawKite(k) {
+  const kid = k.kid;
+  const hx = kid.x + 5 * 0.68 * kid.dir, hy = groundY(kid.x) - 20 * 0.68;
+  ctx.strokeStyle = 'rgba(230,230,232,0.5)'; ctx.lineWidth = 0.6;
+  ctx.beginPath(); ctx.moveTo(hx, hy);
+  if (k.landed) ctx.quadraticCurveTo((hx + k.x) / 2, Math.max(hy, k.y) + 4, k.x, k.y);
+  else ctx.quadraticCurveTo(hx + (k.x - hx) * 0.6, hy - 10, k.x, k.y);
+  ctx.stroke();
+  ctx.save(); ctx.translate(k.x, k.y); ctx.rotate(k.rot);
+  ctx.fillStyle = '#b06a5e';
+  ctx.beginPath(); ctx.moveTo(0, -9); ctx.lineTo(6, 0); ctx.lineTo(0, 9); ctx.lineTo(-6, 0); ctx.closePath(); ctx.fill();
+  ctx.strokeStyle = 'rgba(176,106,94,0.8)'; ctx.lineWidth = 0.8;
+  ctx.beginPath(); ctx.moveTo(0, 9);
+  for (let i = 1; i <= 4; i++) ctx.lineTo(Math.sin(G.t * 4 + i) * 3, 9 + i * 5);
+  ctx.stroke();
+  ctx.restore();
+}
+
+function draw() {
+  const pal = palette();
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+
+  // sky
+  const sky = ctx.createLinearGradient(0, 0, 0, H);
+  sky.addColorStop(0, rgb(pal.top)); sky.addColorStop(1, rgb(pal.bot));
+  ctx.fillStyle = sky; ctx.fillRect(0, 0, W, H);
+
+  // far-away clouds, drifting together
+  for (let i = 0; i < 3; i++) {
+    const span = W + 400;
+    const sx = (((i * 520 + G.t * 5 - G.cam.x * 0.04 * SCALE) % span) + span) % span - 200;
+    const sy = H * (0.12 + i * 0.07);
+    puffs(sx, sy, 0.5 * SCALE, 'rgba(240,242,246,0.22)');
+    puffs(sx + 60 * SCALE, sy + 6 * SCALE, 0.4 * SCALE, 'rgba(240,242,246,0.22)');
+  }
+
+  drawRange(0.12, 0.62, 260, rgb(pal.far), 1.7);
+  drawRange(0.3, 0.74, 200, rgb(pal.near), 4.2);
+
+  // world
+  const k = SCALE * DPR;
+  ctx.setTransform(k, 0, 0, k, -G.cam.x * k, -G.cam.y * k);
+  const vw = viewW(), vh = viewH();
+  const x0 = G.cam.x - 20, x1 = G.cam.x + vw + 20;
+  const bottom = G.cam.y + vh + 60;
+
+  const tg = ctx.createLinearGradient(0, 0, 0, -3300);
+  [[0, '#6d7d5c'], [0.12, '#788059'], [0.3, '#606c4f'], [0.5, '#4e5c4b'], [0.72, '#6f726b'],
+   [0.84, '#8e908e'], [0.9, '#d4d8dc'], [1, '#eef0f2']].forEach(([o, c]) => tg.addColorStop(o, c));
+  ctx.fillStyle = tg;
+  ctx.beginPath(); ctx.moveTo(x0, bottom);
+  for (let x = x0; x <= x1; x += 6) ctx.lineTo(x, groundY(x));
+  ctx.lineTo(x1, groundY(x1)); ctx.lineTo(x1, bottom); ctx.closePath(); ctx.fill();
+  ctx.strokeStyle = 'rgba(30,34,40,0.18)'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(x0, groundY(x0));
+  for (let x = x0; x <= x1; x += 6) ctx.lineTo(x, groundY(x));
+  ctx.stroke();
+
+  const visible = x => x > x0 - 150 && x < x1 + 150;
+  for (const t of G.trees) if (visible(t.x)) drawTree(t);
+  for (const pr of G.props) if (visible(pr.x)) drawProp(pr);
+  for (const kt of G.kites) if (visible(kt.x)) drawKite(kt);
+  for (const p of G.people) if (visible(p.x)) drawPerson(p);
+
+  // rain
+  ctx.strokeStyle = 'rgba(210,218,232,0.55)'; ctx.lineWidth = 1.3;
+  ctx.beginPath();
+  for (const d of G.drops) if (!d.snow) { ctx.moveTo(d.x, d.y); ctx.lineTo(d.x - d.vx * 0.02, d.y - 11); }
+  ctx.stroke();
+  ctx.fillStyle = 'rgba(248,249,252,0.9)';
+  ctx.beginPath();
+  for (const d of G.drops) if (d.snow) { ctx.moveTo(d.x + 1.8, d.y); ctx.arc(d.x, d.y, 1.8, 0, 7); }
+  ctx.fill();
+  ctx.fillStyle = 'rgba(215,222,234,0.6)';
+  for (const s of G.splashes) ctx.fillRect(s.x, s.y, 1.4, 1.4);
+
+  drawCloud();
+
+  // overlays
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  const alt = clamp(-G.cloud.y / 3300, 0, 1);
+  const mist = ctx.createLinearGradient(0, H * 0.55, 0, H);
+  mist.addColorStop(0, 'rgba(225,228,232,0)');
+  mist.addColorStop(1, `rgba(225,228,232,${0.08 + alt * 0.22})`);
+  ctx.fillStyle = mist; ctx.fillRect(0, 0, W, H);
+  const vg = ctx.createRadialGradient(W / 2, H / 2, Math.min(W, H) * 0.3, W / 2, H / 2, Math.max(W, H) * 0.75);
+  vg.addColorStop(0, 'rgba(20,22,30,0)'); vg.addColorStop(1, 'rgba(20,22,30,0.45)');
+  ctx.fillStyle = vg; ctx.fillRect(0, 0, W, H);
+
+  // hud
+  const hudA = 1 - G.fade;
+  ctx.textBaseline = 'alphabetic';
+  ctx.fillStyle = `rgba(245,246,248,${0.65 * hudA})`;
+  ctx.font = '15px Georgia, serif'; ctx.textAlign = 'left';
+  ctx.fillText(`people rained on: ${G.count}`, 20, 32);
+  // altitude line
+  const ly0 = H * 0.25, ly1 = H * 0.75, lx = W - 22;
+  ctx.strokeStyle = `rgba(245,246,248,${0.2 * hudA})`; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(lx, ly0); ctx.lineTo(lx, ly1); ctx.stroke();
+  ctx.fillStyle = `rgba(245,246,248,${0.7 * hudA})`;
+  ctx.beginPath(); ctx.arc(lx, lerp(ly1, ly0, clamp(G.cloud.x / PEAK_X, 0, 1)), 3.5, 0, 7); ctx.fill();
+  ctx.beginPath(); ctx.moveTo(lx - 5, ly0 - 4); ctx.lineTo(lx + 5, ly0 - 4); ctx.lineTo(lx, ly0 - 12); ctx.fill();
+
+  if (G.hint > 0.01) {
+    ctx.fillStyle = `rgba(245,246,248,${0.55 * G.hint * hudA})`;
+    ctx.font = '14px Georgia, serif'; ctx.textAlign = 'center';
+    if (W > 720) ctx.fillText('arrow keys to drift  ·  hold space to rain  ·  or touch and hold  ·  m to mute', W / 2, H - 22);
+    else {
+      ctx.fillText('arrow keys to drift  ·  hold space to rain', W / 2, H - 42);
+      ctx.fillText('or touch and hold  ·  m to mute', W / 2, H - 22);
+    }
+  }
+
+  // thoughts
+  if (G.thoughts.length) {
+    const th = G.thoughts[0];
+    const a = th.t < 0.7 ? th.t / 0.7 : th.t > th.dur - 0.8 ? Math.max(0, (th.dur - th.t) / 0.8) : 1;
+    ctx.save();
+    ctx.font = `italic ${Math.round(clamp(W / 40, 17, 24))}px Georgia, serif`;
+    ctx.textAlign = 'center';
+    ctx.shadowColor = 'rgba(20,22,30,0.6)'; ctx.shadowBlur = 8;
+    ctx.fillStyle = `rgba(248,248,250,${a * 0.92})`;
+    ctx.fillText(th.text, W / 2, H * 0.84);
+    ctx.restore();
+  }
+
+  // ending
+  if (G.fade > 0) {
+    ctx.fillStyle = `rgba(32,35,43,${G.fade})`; ctx.fillRect(0, 0, W, H);
+    const a = clamp((G.fade - 0.5) / 0.5, 0, 1);
+    if (a > 0) {
+      const n = G.count;
+      ctx.textAlign = 'center';
+      ctx.fillStyle = `rgba(240,241,244,${a})`;
+      ctx.font = `italic ${Math.round(clamp(W / 32, 20, 30))}px Georgia, serif`;
+      ctx.fillText(`you rained on ${n} ${n === 1 ? 'person' : 'people'}.`, W / 2, H * 0.44);
+      ctx.font = `italic ${Math.round(clamp(W / 48, 15, 19))}px Georgia, serif`;
+      ctx.fillStyle = `rgba(220,222,228,${a * 0.8})`;
+      ctx.fillText(n === 0 ? "you didn't rain on anyone. that's okay too." : "nobody asked you to. it's just what clouds do.", W / 2, H * 0.44 + 40);
+      ctx.fillStyle = `rgba(220,222,228,${a * 0.5})`;
+      ctx.font = '14px Georgia, serif';
+      ctx.fillText('press R (or tap) to drift again', W / 2, H * 0.44 + 92);
+    }
+  }
+}
+
+// ---------- loop ----------
+reset();
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  if (innerWidth !== W || innerHeight !== H) resize();
+  update(dt);
+  draw();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
